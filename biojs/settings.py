@@ -20,24 +20,32 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # See https://docs.djangoproject.com/en/1.10/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = '$&&+$xz)50khd6q+aq&95r1$2urmmdv37=-*lu3v-wwh46829t'
+# Load from environment variable for security
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '$&&+$xz)50khd6q+aq&95r1$2urmmdv37=-*lu3v-wwh46829t')
 
+# GitHub API credentials - use environment variables
+GITHUB_CLIENT_ID = os.environ.get('GITHUB_CLIENT_ID', '')
+GITHUB_CLIENT_SECRET = os.environ.get('GITHUB_CLIENT_SECRET', '')
+
+# Fallback to config file if env vars not set
 try:
-    from config import GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
-    GITHUB_CLIENT_ID = GITHUB_CLIENT_ID
-    GITHUB_CLIENT_SECRET = GITHUB_CLIENT_SECRET
-except:
-    GITHUB_CLIENT_ID = ''
-    GITHUB_CLIENT_SECRET = ''
+    from config import GITHUB_CLIENT_ID as CONFIG_ID, GITHUB_CLIENT_SECRET as CONFIG_SECRET
+    GITHUB_CLIENT_ID = GITHUB_CLIENT_ID or CONFIG_ID
+    GITHUB_CLIENT_SECRET = GITHUB_CLIENT_SECRET or CONFIG_SECRET
+except ImportError:
+    pass
 
 # SECURITY WARNING: don't run with debug turned on in production!
-try:
-    from config import DEBUG
-    DEBUG = DEBUG
-except:
-    DEBUG = False
+DEBUG = os.environ.get('DJANGO_DEBUG', 'False').lower() == 'true'
 
-ALLOWED_HOSTS = ['*']
+try:
+    from config import DEBUG as CONFIG_DEBUG
+    DEBUG = CONFIG_DEBUG if 'CONFIG_DEBUG' in locals() else DEBUG
+except ImportError:
+    pass
+
+# Restrict allowed hosts in production
+ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', '*').split(',')
 
 
 # Application definition
@@ -67,6 +75,18 @@ MIDDLEWARE = [
 
 ROOT_URLCONF = 'biojs.urls'
 
+# Security settings
+SECURE_BROWSER_XSS_FILTER = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
+SECURE_HSTS_INCLUDE_SUBDOMAINS = True if not DEBUG else False
+SECURE_SSL_REDIRECT = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_HTTPONLY = True
+SESSION_COOKIE_HTTPONLY = True
+
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
@@ -89,6 +109,7 @@ WSGI_APPLICATION = 'biojs.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/1.10/ref/settings/#databases
 
+# Database configuration with connection pooling
 try:
     from config import DATABASE_NAME, DATABASE_USERNAME, DATABASE_PASSWORD
     DATABASES = {
@@ -98,14 +119,19 @@ try:
             'USER': DATABASE_USERNAME,
             'PASSWORD': DATABASE_PASSWORD,
             'HOST': 'localhost',
-            'PORT': '',                      # Set to empty string for default.
+            'PORT': '',
+            'CONN_MAX_AGE': 600,  # Connection pooling: keep connections for 10 min
+            'OPTIONS': {
+                'connect_timeout': 10,
+            }
         }
     }
-except:
+except ImportError:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
             'NAME': os.path.join(BASE_DIR, 'db.sqlite3'),
+            'CONN_MAX_AGE': 600,
         }
     }
 
@@ -148,10 +174,26 @@ CACHES = {
         "LOCATION": "redis://127.0.0.1:6379/1",
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-        }
+        },
+        "KEY_PREFIX": "biojs",
+        "TIMEOUT": 300,  # Default 5 min timeout
     }
 }
 
+# REST Framework configuration
+REST_FRAMEWORK = {
+    'DEFAULT_RENDERER_CLASSES': [
+        'rest_framework.renderers.JSONRenderer',
+    ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '100/hour',  # 100 requests per hour for anonymous users
+    },
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.LimitOffsetPagination',
+    'PAGE_SIZE': 20,
+}
 
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/1.10/howto/static-files/

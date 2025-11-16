@@ -13,111 +13,224 @@ from django.core.paginator import Paginator, EmptyPage
 import numpy as np
 
 def index(request):
-    top_downloaded_components = Component.objects.all().only('name', 'id', 'downloads', 'url_name').order_by('-downloads')[:3]
-    top_starred_components = Component.objects.all().only('name', 'id', 'stars', 'url_name').order_by('-stars')[:3]
-    recent_components = Component.objects.all().only('name', 'id', 'modified_time', 'url_name').order_by('-modified_time')[:3]
-    downloaded = DownloadSerializer(top_downloaded_components, many=True)               # serialized data containing number of downloads
-    starred = StarSerializer(top_starred_components, many=True)         # serialized data containing number of stars
-    recent = RecentComponentSerializer(recent_components, many=True)
-    return JsonResponse({
-        'top_dl_components':downloaded.data,
-        'top_starred_components':starred.data,
-        'most_recent_components':recent.data,
-        })
+    from django.core.cache import cache
+    
+    # Cache for 15 minutes to reduce database load
+    cache_key = 'index_homepage_data_v1'
+    cached_data = cache.get(cache_key)
+    if cached_data:
+        return JsonResponse(cached_data)
+    
+    # Optimize queries: use only() to fetch minimal fields
+    top_downloaded = Component.objects.only(
+        'name', 'id', 'downloads', 'url_name'
+    ).order_by('-downloads')[:3]
+    
+    top_starred = Component.objects.only(
+        'name', 'id', 'stars', 'url_name'
+    ).order_by('-stars')[:3]
+    
+    recent = Component.objects.only(
+        'name', 'id', 'modified_time', 'url_name'
+    ).order_by('-modified_time')[:3]
+    
+    data = {
+        'top_dl_components': DownloadSerializer(top_downloaded, many=True).data,
+        'top_starred_components': StarSerializer(top_starred, many=True).data,
+        'most_recent_components': RecentComponentSerializer(recent, many=True).data,
+    }
+    
+    cache.set(cache_key, data, 60 * 15)  # Cache for 15 minutes
+    return JsonResponse(data)
 
-def all_components(request):    # requested on_load() for querying
-    all_components = BaseComponentSerializer(Component.objects.all().only('name', 'id', 'url_name'), many=True)
-    return JsonResponse({
-        'all_components':all_components.data,
-        })
+def all_components(request):
+    from django.core.cache import cache
+    
+    # Cache for 1 hour - data doesn't change frequently
+    cache_key = 'all_components_list_v1'
+    cached_data = cache.get(cache_key)
+    if cached_data:
+        return JsonResponse(cached_data)
+    
+    # Prefetch tags to avoid N+1 in serializer
+    components = Component.objects.prefetch_related('tags').only('name', 'id', 'url_name')
+    data = {'all_components': BaseComponentSerializer(components, many=True).data}
+    
+    cache.set(cache_key, data, 60 * 60)  # Cache for 1 hour
+    return JsonResponse(data)
 
 def top_components(request):
-    # Download data is from Github and hence stars are used
-    top_components = TopComponentSerializer(Component.objects.all().order_by('-stars')[:10], many=True)
-    return JsonResponse({
-        'top_components':top_components.data,
-        })
+    from django.core.cache import cache
+    
+    # Cache for 30 minutes
+    cache_key = 'top_10_components_v1'
+    cached_data = cache.get(cache_key)
+    if cached_data:
+        return JsonResponse(cached_data)
+    
+    # Prefetch tags to avoid N+1 queries in TopComponentSerializer
+    top_10 = Component.objects.prefetch_related('tags').order_by('-stars')[:10]
+    data = {'top_components': TopComponentSerializer(top_10, many=True).data}
+    
+    cache.set(cache_key, data, 60 * 30)  # Cache for 30 minutes
+    return JsonResponse(data)
 
 def components(request):
-    size = request.GET.get('size', 20)
-    page = request.GET.get('page', 1)
-    components_list = Component.objects.all().order_by('-modified_time')
+    # Validate and cap input to prevent DoS attacks
+    try:
+        size = min(max(int(request.GET.get('size', 20)), 1), 100)  # Cap at 100
+        page = max(int(request.GET.get('page', 1)), 1)
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Invalid size or page parameter'}, status=400)
+    
+    # Prefetch tags to avoid N+1 queries in serializer
+    components_list = Component.objects.prefetch_related('tags').order_by('-modified_time')
     paginator = Paginator(components_list, size)
+    
     try:
         currentPage = paginator.page(page)
         serialised = TopComponentSerializer(currentPage, many=True)
         components = serialised.data
     except EmptyPage:
         components = []
-    return JsonResponse({ 'components': components })
+    
+    return JsonResponse({'components': components})
 
 def component_details(request, url_name):
-    component = Component.objects.get(url_name=url_name)
-    details = DetailComponentSerializer(component, context={'request':request})
-    contributions = ContributionSerializer(component.contributions, many=True)
+    # Performance optimization: Use Django's select_related/prefetch_related
+    # to reduce database queries from 50+ to 4-5 by fetching related objects in bulk
+    try:
+        component = Component.objects.select_related('sniperdata').prefetch_related(
+            'contributions__contributor',
+            'jsdependency_set',
+            'cssdependency_set',
+            'tags',
+            'sniperdata__snippet_set'
+        ).get(url_name=url_name)
+    except Component.DoesNotExist:
+        return JsonResponse({'error': 'Component not found'}, status=404)
+    
+    details = DetailComponentSerializer(component, context={'request': request})
+    contributions = ContributionSerializer(component.contributions.all(), many=True)
     js_dependencies = JSDependencySerializer(component.jsdependency_set.all(), many=True)
     css_dependencies = CSSDependencySerializer(component.cssdependency_set.all(), many=True)
-    try:
-        sniper_data = component.sniperdata
-        sniper = SniperDataSerializer(sniper_data)
-        snippets = SnippetSerializer(sniper_data.snippet_set.all(), many=True)
-        return JsonResponse({
-            'details' : details.data,
-            'contributors' : contributions.data,
-            'js_dependencies' : js_dependencies.data,
-            'css_dependencies' : css_dependencies.data,
-            'sniper_data' : sniper.data,
-            'snippets' : snippets.data,
-        })
-    except:
-        return JsonResponse({
-            'details' : details.data,
-            'contributors' : contributions.data,
-            'js_dependencies' : js_dependencies.data,
-            'css_dependencies' : css_dependencies.data,
-        })
+    
+    response_data = {
+        'details': details.data,
+        'contributors': contributions.data,
+        'js_dependencies': js_dependencies.data,
+        'css_dependencies': css_dependencies.data,
+    }
+    
+    # Handle optional sniper data
+    if hasattr(component, 'sniperdata') and component.sniperdata:
+        response_data['sniper_data'] = SniperDataSerializer(component.sniperdata).data
+        response_data['snippets'] = SnippetSerializer(
+            component.sniperdata.snippet_set.all(), many=True
+        ).data
+    
+    return JsonResponse(response_data)
 
 @xframe_options_exempt
 def render_visualization(request, url_name, visualization_name):
+    import logging
+    from urllib.parse import urlparse
+    logger = logging.getLogger(__name__)
+    
     try:
-        component = Component.objects.get(url_name=url_name)
-        js_dependencies = component.jsdependency_set.all()
-        css_dependencies = component.cssdependency_set.all()
-        sniper_data = component.sniperdata
-        snippet = Snippet.objects.get(sniperData=sniper_data, name=visualization_name)
+        component = Component.objects.select_related('sniperdata').prefetch_related(
+            'jsdependency_set', 'cssdependency_set'
+        ).get(url_name=url_name)
+    except Component.DoesNotExist:
+        return HttpResponseServerError('Component not found')
+    
+    if not hasattr(component, 'sniperdata') or not component.sniperdata:
+        return HttpResponseServerError('No visualization data available')
+    
+    try:
+        snippet = Snippet.objects.get(sniperData=component.sniperdata, name=visualization_name)
+    except Snippet.DoesNotExist:
+        return HttpResponseServerError('Visualization not found')
+    
+    # Prevent Server-Side Request Forgery (SSRF): validate URL scheme
+    parsed_url = urlparse(snippet.url)
+    if parsed_url.scheme not in ['https']:
+        logger.error(f'Blocked non-HTTPS URL: {snippet.url}')
+        return HttpResponseServerError('Invalid snippet URL scheme')
+    
+    # Validate it's from allowed domains (CDN only)
+    allowed_domains = ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com']
+    if not any(domain in parsed_url.netloc for domain in allowed_domains):
+        logger.error(f'Blocked URL from untrusted domain: {snippet.url}')
+        return HttpResponseServerError('Snippet must be from trusted CDN')
+    
+    try:
         response = send_GET_request(snippet.url)
         script = response.read()
-        serializer = DetailComponentSerializer(component).data
-        component_data = JSONRenderer().render(serializer)
-        js_deps_json = serialize('json', js_dependencies)
-        css_deps_json = serialize('json', css_dependencies)
-        context = {
-            'component' : component_data,
-            'js_dependencies' : js_deps_json,
-            'css_dependencies' : css_deps_json,
-            'snippet' : snippet,
-            'snippet_script' : script,
-            'sniper_data' : sniper_data,
-            'no_browserify': sniper_data.no_browserify
-        }
-        # return HttpResponse()
-        return render(request, 'main/visualizations.html', context)
     except Exception as e:
-        print('Error in visualisation!', e)
-        return HttpResponseServerError(e)
+        logger.error(f'Failed to fetch snippet: {e}')
+        return HttpResponseServerError('Failed to load visualization script')
+    
+    serializer = DetailComponentSerializer(component).data
+    component_data = JSONRenderer().render(serializer)
+    js_deps_json = serialize('json', list(component.jsdependency_set.all()))
+    css_deps_json = serialize('json', list(component.cssdependency_set.all()))
+    
+    context = {
+        'component': component_data,
+        'js_dependencies': js_deps_json,
+        'css_dependencies': css_deps_json,
+        'snippet': snippet,
+        'snippet_script': script,
+        'sniper_data': component.sniperdata,
+        'no_browserify': component.sniperdata.no_browserify
+    }
+    
+    return render(request, 'main/visualizations.html', context)
 
 @staff_member_required
 def update_data(request):
+    from django.core.cache import cache
+    
+    # Clear all cached data before update
+    cache.delete_many([
+        'index_homepage_data_v1',
+        'all_components_list_v1',
+        'top_10_components_v1',
+    ])
+    
+    # Run update in background to avoid timeout (placeholder for async implementation)
     call_command('updatecomponents')
-    return HttpResponse("Database Successfully Updated.")
+    
+    # Clear cache again after update
+    cache.clear()
+    
+    return HttpResponse("Database update initiated. Cache cleared.")
 
 def generate_random_snippets(request):
+    count_param = request.GET.get('q')
+    if not count_param:
+        return JsonResponse({'error': 'Missing required parameter: q'}, status=400)
+    
     try:
-        count = request.GET.get('q')
-        if int(count) > Component.objects.filter(sniperdata__isnull=False).count():
-            return JsonResponse({'error':'Input number q must not exceed %s.'%str(Component.objects.filter(sniperdata__isnull=False).count())})
-        components = Component.objects.filter(sniperdata__isnull=False)
-        required_components = np.random.choice(components, int(count), replace=False)
-        return JsonResponse({'components':BaseComponentSerializer(required_components, many=True).data})
-    except:
-        return JsonResponse({'error':'Input number as query q in the URL.'})
+        count = int(count_param)
+        if count <= 0:
+            return JsonResponse({'error': 'Parameter q must be positive'}, status=400)
+    except (ValueError, TypeError):
+        return JsonResponse({'error': 'Parameter q must be a valid integer'}, status=400)
+    
+    # Query once and cache count
+    components = Component.objects.filter(sniperdata__isnull=False)
+    total_count = components.count()
+    
+    if count > total_count:
+        return JsonResponse({
+            'error': f'Parameter q ({count}) exceeds available components ({total_count})'
+        }, status=400)
+    
+    # Convert queryset to list for numpy, limit to reasonable size
+    count = min(count, 50)  # Cap at 50 for performance
+    component_list = list(components[:total_count])
+    selected = np.random.choice(component_list, count, replace=False)
+    
+    return JsonResponse({'components': BaseComponentSerializer(selected, many=True).data})

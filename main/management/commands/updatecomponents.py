@@ -122,153 +122,200 @@ class Command(BaseCommand):
     help = "Command to update the details of all the components from Github"
 
     def handle(self, *args, **options):
-        all_components = get_npm_data()['objects']
+        import logging
+        logger = logging.getLogger(__name__)
+        
+        try:
+            all_components = get_npm_data()['objects']
+        except Exception as e:
+            logger.error(f'Failed to fetch NPM data: {e}')
+            return
+        
         for component in all_components:
             component_data = component['package']
-            try:
-                _component = Component.objects.get(name=component_data['name'])
-                print ('exists')
-            except:
-                _component = Component.objects.create(name=component_data['name'])
-            print (_component.name)
-            try:
-                _component.version = component_data['version']
-            except:
-                pass
-            try:
-                _component.short_description = component_data['description']
-            except:
-                pass
-            try:
-                tags = component_data['keywords']
-            except:
-                tags = []
-            for tag in tags:
+            component_name = component_data.get('name')
+            
+            if not component_name:
+                logger.warning('Skipping component with no name')
+                continue
+            
+            # Use get_or_create for atomic operation
+            _component, created = Component.objects.get_or_create(
+                name=component_name,
+                defaults={'url_name': component_name.replace(' ', '-').replace('/', '-').replace('@', '').replace('.', '-').lower()}
+            )
+            logger.info(f"{'Created' if created else 'Updating'} component: {_component.name}")
+            
+            # Update version safely
+            _component.version = component_data.get('version')
+            _component.short_description = component_data.get('description')
+            
+            # Process tags efficiently with get_or_create
+            keywords = component_data.get('keywords', [])
+            if keywords:
+                for keyword in keywords[:20]:  # Limit to 20 tags
+                    if keyword and len(keyword) <= 100:  # Validate tag
+                        tag, _ = Tag.objects.get_or_create(name=keyword)
+                        _component.tags.add(tag)
+            
+            # Parse date with proper error handling
+            date_str = component_data.get('date')
+            if date_str:
                 try:
-                    _tag = Tag.objects.get(name=tag)
-                except:
-                    _tag = Tag.objects.create(name=tag)
-                    _component.tags.add(_tag)
-                if not _tag in _component.tags.all():
-                    _component.tags.add(_tag)
-            try:
-                str_date = component_data['date']
-                req_date = datetime.strptime(str_date, "%Y-%m-%dT%H:%M:%S.%fZ") #This object is timezone unaware
-                aware_date = pytz.utc.localize(req_date)    #This object is now timezone aware
-                _component.modified_time = aware_date
-            except:
-                pass
-            try:
-                _component.npm_url = component_data['links']['npm']
-            except:
-                pass
-            try:
-                _component.homepage_url = component_data['links']['homepage']
-            except:
-                pass
-            try:
-                github_url = component_data['links']['repository']
-                url_list = github_url.split('/')
-                _component.github_url = 'https://api.github.com/repos/' + str(url_list[3]) + '/' + str(url_list[4])
-            except:
-                pass
-            try:
-                _component.author = component_data['author']['name']
-            except:
-                pass
-            try:
-                _component.author_email = component_data['author']['email']
-            except:
-                pass
+                    req_date = datetime.strptime(date_str, "%Y-%m-%dT%H:%M:%S.%fZ")
+                    _component.modified_time = pytz.utc.localize(req_date)
+                except ValueError as e:
+                    logger.warning(f'Invalid date format for {component_name}: {e}')
+            
+            # Extract links safely
+            links = component_data.get('links', {})
+            _component.npm_url = links.get('npm')
+            _component.homepage_url = links.get('homepage')
+            
+            # Parse GitHub URL more robustly
+            repo_url = links.get('repository', '')
+            if repo_url and 'github.com' in repo_url:
+                import re
+                match = re.search(r'github\.com/([^/]+)/([^/?#]+)', repo_url)
+                if match:
+                    owner, repo = match.groups()
+                    _component.github_url = f'https://api.github.com/repos/{owner}/{repo}'
+            
+            # Extract author info safely
+            author_data = component_data.get('author', {})
+            if isinstance(author_data, dict):
+                _component.author = author_data.get('name')
+                _component.author_email = author_data.get('email')
+            
             _component.save()
 
             if _component.github_url:
-                print (_component.github_url)
+                logger.info(f'Fetching GitHub data: {_component.github_url}')
                 try:
                     response = send_GET_request(_component.github_url, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
                     github_data = json.load(response)
                 except urllib2.HTTPError as e:
-                    print('Error getting github data!')
-                    print(e)
-                    print GITHUB_CLIENT_ID
+                    logger.error(f'HTTP error fetching GitHub data for {component_name}: {e.code}')
+                    if e.code == 404:
+                        logger.warning(f'Repository not found: {_component.github_url}')
+                    elif e.code == 403:
+                        logger.error('GitHub API rate limit exceeded')
                     continue
                 except Exception as e:
-                    print('Unexpected error accessing Github!')
-                    print(e)
+                    logger.error(f'Unexpected error accessing GitHub for {component_name}: {e}')
                     continue
-                _component.stars = github_data['stargazers_count']
-                _component.forks = github_data['forks']
-                # subscriber_count
-                _component.watchers = github_data['subscribers_count']
-                _component.icon_url = github_data['owner']['avatar_url']
-                _component.open_issues = github_data['open_issues']
-                try:
-                    _component.license = github_data['license']['name']
-                except:
-                    pass
-                try:
-                    str_date = github_data['created_at']
-                    req_date = datetime.strptime(str_date, "%Y-%m-%dT%H:%M:%SZ") #This object is timezone unaware
-                    aware_date = pytz.utc.localize(req_date)    #This object is now timezone aware
-                    _component.created_time = aware_date
-                except:
-                    pass
-                # try:
-                str_date = github_data['updated_at']
-                req_date = datetime.strptime(str_date, "%Y-%m-%dT%H:%M:%SZ") #This object is timezone unaware
-                aware_date = pytz.utc.localize(req_date)    #This object is now timezone aware
-                # if _component.github_update_time:
-                #     if aware_date > _component.github_update_time:
-                #         _component.github_updated_time = aware_date
-                #         latest_commit_hash = get_commit_hash(github_data['commits_url'])
-                #         _component.latest_commit_hash = latest_commit_hash
-                        # update_visualizations(_component, latest_commit_hash)
-                # else:
-                _component.github_update_time = aware_date
-                try:
-                    response = send_GET_request(github_data['commits_url'].split('{')[0], GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
-                    latest_commit = json.load(response)[0]
-                    latest_commit_hash = latest_commit['sha']
-                    _component.latest_commit_hash = latest_commit_hash
-                except:
-                    print('Error getting commit hash!')
-                    pass
-                try:
-                    update_visualizations(_component, latest_commit_hash)
-                except Exception as e:
-                    print('Error updating visualisations!')
-                    print(e)
-                # except:
-                #     pass
+                # Extract GitHub stats safely with .get()
+                _component.stars = github_data.get('stargazers_count', 0)
+                _component.forks = github_data.get('forks', 0)
+                _component.watchers = github_data.get('subscribers_count', 0)
+                _component.open_issues = github_data.get('open_issues', 0)
+                
+                # Extract owner avatar URL safely
+                owner = github_data.get('owner', {})
+                if isinstance(owner, dict):
+                    _component.icon_url = owner.get('avatar_url')
+                
+                # Extract license safely
+                license_data = github_data.get('license')
+                if license_data and isinstance(license_data, dict):
+                    _component.license = license_data.get('name')
+                
+                # Parse created_at date
+                created_str = github_data.get('created_at')
+                if created_str:
+                    try:
+                        req_date = datetime.strptime(created_str, "%Y-%m-%dT%H:%M:%SZ")
+                        _component.created_time = pytz.utc.localize(req_date)
+                    except ValueError as e:
+                        logger.warning(f'Invalid created_at date for {component_name}: {e}')
+                
+                # Parse updated_at date
+                updated_str = github_data.get('updated_at')
+                if updated_str:
+                    try:
+                        req_date = datetime.strptime(updated_str, "%Y-%m-%dT%H:%M:%SZ")
+                        aware_date = pytz.utc.localize(req_date)
+                        _component.github_update_time = aware_date
+                    except ValueError as e:
+                        logger.warning(f'Invalid updated_at date for {component_name}: {e}')
+                
+                # Fetch latest commit hash
+                commits_url = github_data.get('commits_url', '').split('{')[0]
+                if commits_url:
+                    try:
+                        response = send_GET_request(commits_url, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
+                        commits = json.load(response)
+                        if commits and isinstance(commits, list):
+                            _component.latest_commit_hash = commits[0].get('sha')
+                    except urllib2.HTTPError as e:
+                        logger.warning(f'Failed to fetch commits for {component_name}: {e.code}')
+                    except Exception as e:
+                        logger.warning(f'Error getting commit hash for {component_name}: {e}')
+                
+                # Update visualizations if we have commit hash
+                if _component.latest_commit_hash:
+                    try:
+                        update_visualizations(_component, _component.latest_commit_hash)
+                    except Exception as e:
+                        logger.warning(f'Error updating visualizations for {component_name}: {e}')
                 _component.save()
-                print (str(github_data['contributors_url']))
+                
+                # Fetch contributors
+                contributors_url = github_data.get('contributors_url')
+                if not contributors_url:
+                    continue
+                
+                logger.info(f'Fetching contributors: {contributors_url}')
                 try:
-                    response = send_GET_request(str(github_data['contributors_url']), GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
+                    response = send_GET_request(contributors_url, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
                     contributors_data = json.load(response)
-                except:
+                except urllib2.HTTPError as e:
+                    logger.warning(f'Failed to fetch contributors for {component_name}: {e.code}')
                     continue
-                commits = 0
-                count = 0
-                try:
-                    for contributor in contributors_data:
-                        try:
-                            _contributor = Contributor.objects.get(username=contributor["login"])
-                        except:
-                            _contributor = Contributor.objects.create(username=contributor["login"], avatar_url=contributor["avatar_url"])
-                        try:
-                            _contribution = Contribution.objects.get(component=_component, contributor=_contributor)
-                            _contribution.contributions = contributor["contributions"]
-                            _contribution.save()
-                        except:
-                            _contribution = Contribution.objects.create(component=_component, contributor=_contributor, contributions=contributor["contributions"])
-                        commits += _contribution.contributions
-                        count +=1
-                except:
-                    print ('Error')
+                except Exception as e:
+                    logger.error(f'Error fetching contributors for {component_name}: {e}')
                     continue
-                # response = send_GET_request(github_data['downloads_url'], GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET)
-                # downloads_array = json.load(response)
-                _component.downloads = get_npm_downloads(_component.npm_url)
-                _component.commits = commits
-                _component.no_of_contributors = count
+                
+                if not isinstance(contributors_data, list):
+                    logger.warning(f'Invalid contributors data for {component_name}')
+                    continue
+                
+                total_commits = 0
+                contributor_count = 0
+                
+                for contributor in contributors_data:
+                    username = contributor.get('login')
+                    avatar_url = contributor.get('avatar_url')
+                    contribution_count = contributor.get('contributions', 0)
+                    
+                    if not username:
+                        continue
+                    
+                    # Use get_or_create for atomic operation
+                    _contributor, _ = Contributor.objects.get_or_create(
+                        username=username,
+                        defaults={'avatar_url': avatar_url}
+                    )
+                    
+                    # Update or create contribution record
+                    _contribution, created = Contribution.objects.update_or_create(
+                        component=_component,
+                        contributor=_contributor,
+                        defaults={'contributions': contribution_count}
+                    )
+                    
+                    total_commits += contribution_count
+                    contributor_count += 1
+                
+                # Fetch NPM download stats
+                if _component.npm_url:
+                    try:
+                        _component.downloads = get_npm_downloads(_component.npm_url)
+                    except Exception as e:
+                        logger.warning(f'Failed to get download stats for {component_name}: {e}')
+                
+                _component.commits = total_commits
+                _component.no_of_contributors = contributor_count
                 _component.save()
+                
+                logger.info(f'Successfully updated {component_name}')
